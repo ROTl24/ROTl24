@@ -24,6 +24,9 @@ Native English speaker. Say hi anytime.
 **[wenyao](https://github.com/ROTl24/wenyao)** · TypeScript · Windows
 An evidence-driven Liuyao desktop app: deterministic hexagram facts, classical sources, and constrained AI interpretation.
 
+**[session-board](https://github.com/ROTl24/session-board)** · C# · Windows
+A dashboard for tracking Claude Desktop sessions across projects, with status groups, reminders, and a floating overlay.
+
 **[tiktok-ai-skills](https://github.com/ROTl24/tiktok-ai-skills)** · Agent Skill
 Turns a product photo into a shoot-ready TikTok UGC ad plan. Storyboard-first, with US/CN compliance routing and hard guardrails against fabricated claims.
 
