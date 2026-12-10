@@ -10,7 +10,7 @@ import os
 LOGIN = "ROTl24"
 NAME = "dickbown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SVG_PATH = os.path.join(ROOT, "assets", "terminal.svg")
+SVG_PATH = os.path.join(ROOT, "assets", "profile-terminal.svg")
 
 
 # ------------------------------------------------------------- terminal -----
@@ -175,4 +175,4 @@ if __name__ == "__main__":
     os.makedirs(os.path.dirname(SVG_PATH), exist_ok=True)
     open(SVG_PATH, "w", encoding="utf-8", newline="\n").write(render_svg())
     open(TICKER_PATH, "w", encoding="utf-8", newline="\n").write(render_ticker())
-    print("Wrote assets/terminal.svg and assets/ticker.svg")
+    print("Wrote assets/profile-terminal.svg and assets/ticker.svg")

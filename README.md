@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/terminal.svg" width="100%" alt="dickbown: neofetch and projects">
+  <img src="./assets/profile-terminal.svg" width="100%" alt="dickbown: neofetch and projects">
 </p>
 <p align="center">
   <img src="./assets/ticker.svg" width="100%" alt="agent systems · creative tooling · full-stack products · wenyao · tiktok-ai-skills · open source">
