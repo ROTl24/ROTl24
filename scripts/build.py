@@ -1,64 +1,16 @@
-"""Build the profile README.
-
-- Fetches merged pull requests authored by LOGIN in repositories LOGIN does not own.
-- Renders assets/terminal.svg: a self-contained animated terminal (SMIL, no scripts, no external fonts).
-- Rewrites the block between <!-- prs:start --> and <!-- prs:end --> in README.md.
+"""Build the two animated SVG banners used in the profile README.
 
 Run from the repo root:  python scripts/build.py
-Auth: GH_TOKEN or GITHUB_TOKEN in the environment (falls back to `gh auth token`).
 """
 from __future__ import annotations
 
 import html
-import json
 import os
-import re
-import subprocess
-import urllib.parse
-import urllib.request
-from datetime import date
 
 LOGIN = "ROTl24"
 NAME = "dickbown"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SVG_PATH = os.path.join(ROOT, "assets", "terminal.svg")
-README_PATH = os.path.join(ROOT, "README.md")
-
-# ---------------------------------------------------------------- data ------
-
-
-def token() -> str:
-    t = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if t:
-        return t
-    return subprocess.check_output(["gh", "auth", "token"], text=True).strip()
-
-
-def fetch_prs() -> list[dict]:
-    q = f"author:{LOGIN} type:pr -user:{LOGIN}"
-    url = ("https://api.github.com/search/issues?q=" + urllib.parse.quote(q)
-           + "&sort=created&order=desc&per_page=50")
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {token()}",
-        "Accept": "application/vnd.github+json",
-        "User-Agent": f"{LOGIN}-profile-builder",
-    })
-    with urllib.request.urlopen(req, timeout=30) as r:
-        items = json.load(r)["items"]
-    prs = []
-    for it in items:
-        repo = it["repository_url"].split("/repos/")[1]
-        merged = bool((it.get("pull_request") or {}).get("merged_at"))
-        state = "merged" if merged else it["state"]  # merged | open | closed
-        prs.append({
-            "repo": repo,
-            "number": it["number"],
-            "title": it["title"],
-            "url": it["html_url"],
-            "state": state,
-            "date": it["created_at"][:10],
-        })
-    return [p for p in prs if p["state"] == "merged"]
 
 
 # ------------------------------------------------------------- terminal -----
@@ -66,7 +18,6 @@ def fetch_prs() -> list[dict]:
 W = 1100
 PAD_X, LINE_H, TOP = 40, 30, 94           # left padding, line height, first baseline
 FS, CW = 18, 10.8                         # font size, forced character advance
-MAX_COLS = int((W - 2 * PAD_X) / CW)      # characters per line
 CMD_CPS = 0.055                           # seconds per typed character
 PROMPT = "~ $ "
 FONT = ("ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, "
@@ -74,7 +25,7 @@ FONT = ("ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, "
 
 C = dict(bg="#0B0F17", border="#1C2433", bar="#111826", title="#6B7A90",
          prompt="#3FB950", cmd="#E6EDF3", out="#8B98A9", key="#C9D1D9", art="#E6EDF3",
-         orange="#FF9F43", merged="#D2A8FF", open="#3FB950", closed="#F85149")
+         orange="#FF9F43")
 
 ART = [  # figlet "slant"
     "       ___      __   __                      ",
@@ -87,13 +38,8 @@ ART_W = max(len(r) for r in ART)
 INFO_COL = ART_W + 4
 
 
-def fit(s: str, n: int) -> str:
-    return s if len(s) <= n else s[: n - 1] + "…"
-
-
-def neofetch_block(prs: list[dict]) -> list[dict]:
-    """Side-by-side figlet name (left) and key/value info (right), then a colour swatch row."""
-    merged = len(prs)
+def neofetch_block() -> list[dict]:
+    """Side-by-side figlet name and profile info."""
     info = [
         [(f"{NAME}@github", "key")],
         [("─" * len(f"{NAME}@github"), "out")],
@@ -101,8 +47,8 @@ def neofetch_block(prs: list[dict]) -> list[dict]:
         [("Location  ", "key"), ("Germany · 12 countries so far", "cmd")],
         [("Languages ", "key"), ("English (native)", "cmd")],
         [("Focus     ", "key"), ("agents · creative tooling · full-stack", "cmd")],
-        [("Projects  ", "key"), ("wenyao", "orange"), (" · ", "out"), ("tiktok-ai-skills", "orange")],
-        [("Upstream  ", "key"), (f"{merged} merged pull requests", "cmd")],
+        [("Projects  ", "key"), ("wenyao", "orange"), (" · ", "out"), ("session-board", "orange")],
+        [("          ", "key"), ("tiktok-ai-skills", "orange")],
         [("Contact   ", "key"), ("xdickbown@gmail.com", "cmd")],
     ]
     rows: list[dict] = []
@@ -116,26 +62,15 @@ def neofetch_block(prs: list[dict]) -> list[dict]:
     return rows
 
 
-def terminal_lines(prs: list[dict]) -> list[dict]:
+def terminal_lines() -> list[dict]:
     """Each line: {'segs': [(text, color)], 'typed': bool}. Typed lines start with the prompt."""
     P = [(PROMPT, "prompt")]
     lines: list[dict] = [{"typed": True, "segs": P + [("neofetch", "cmd")]}]
-    lines += neofetch_block(prs)
+    lines += neofetch_block()
     lines += [
         {"typed": False, "segs": [("", "out")]},
-        {"typed": True, "segs": P + [("gh pr list --author @me --state merged --search '-user:@me' --limit 4", "cmd")]},
+        {"typed": True, "segs": list(P)},  # idle prompt with a blinking caret
     ]
-    repo_w, num_w = 30, 6
-    for pr in prs[:4]:
-        repo = fit(pr["repo"], repo_w).ljust(repo_w)
-        num = f"#{pr['number']}".ljust(num_w)
-        state = pr["state"].ljust(7)
-        title = fit(pr["title"], MAX_COLS - 2 - 7 - 1 - repo_w - 1 - num_w - 1)
-        lines.append({"typed": False, "segs": [
-            ("● ", pr["state"]), (state, pr["state"]), (" ", "out"), (repo, "cmd"), (" ", "out"),
-            (num, "orange"), (" ", "out"), (title, "out"),
-        ]})
-    lines.append({"typed": True, "segs": list(P)})  # idle prompt with a blinking caret
     return lines
 
 
@@ -144,8 +79,8 @@ def clip(i: int, y: int, start_w: float, anims: str) -> str:
             f'height="{LINE_H}">{anims}</rect></clipPath>')
 
 
-def render_svg(prs: list[dict]) -> str:
-    lines = terminal_lines(prs)
+def render_svg() -> str:
+    lines = terminal_lines()
     height = TOP + LINE_H * len(lines) + 24
     t = 0.6  # timeline cursor in seconds
     defs, body, caret = [], [], []
@@ -193,7 +128,7 @@ def render_svg(prs: list[dict]) -> str:
     nl = "\n"
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" viewBox="0 0 {W} {height}" role="img" aria-labelledby="t d">
 <title id="t">{NAME} ({LOGIN}) terminal</title>
-<desc id="d">Animated terminal: whoami, projects wenyao and tiktok-ai-skills, and recent pull requests to other open-source repositories.</desc>
+<desc id="d">Animated terminal: profile info and projects wenyao, session-board, and tiktok-ai-skills.</desc>
 <style>text{{font-family:{FONT};font-size:{FS}px;white-space:pre}}</style>
 <defs>{"".join(defs)}</defs>
 <rect x="0.5" y="0.5" width="{W - 1}" height="{height - 1}" rx="14" fill="{C['bg']}" stroke="{C['border']}"/>
@@ -236,33 +171,8 @@ def render_ticker() -> str:
 """
 
 
-# --------------------------------------------------------------- readme -----
-
-
-def prs_markdown(prs: list[dict]) -> str:
-    rows = []
-    for pr in prs[:8]:
-        icon = f'<img src="./assets/icons/{pr["state"]}.svg" width="16" height="16" alt="{pr["state"]}" align="top">'
-        rows.append(f"{icon}&nbsp; **[{pr['repo']}](https://github.com/{pr['repo']})** "
-                    f"[#{pr['number']}]({pr['url']}) · {pr['title']}  ")
-        rows.append(f"<sub>{pr['date']}</sub>\n")
-    rows.append(f"<sub>Updated {date.today().isoformat()} · regenerated daily by GitHub Actions</sub>")
-    return "\n".join(rows)
-
-
-def update_readme(prs: list[dict]) -> None:
-    md = open(README_PATH, encoding="utf-8").read()
-    if "<!-- prs:start -->" not in md or "<!-- prs:end -->" not in md:
-        raise SystemExit("README.md has no <!-- prs:start --> / <!-- prs:end --> markers")
-    block = "<!-- prs:start -->\n" + prs_markdown(prs) + "\n<!-- prs:end -->"
-    new = re.sub(r"<!-- prs:start -->.*?<!-- prs:end -->", lambda m: block, md, flags=re.S)
-    open(README_PATH, "w", encoding="utf-8", newline="\n").write(new)
-
-
 if __name__ == "__main__":
-    prs = fetch_prs()
     os.makedirs(os.path.dirname(SVG_PATH), exist_ok=True)
-    open(SVG_PATH, "w", encoding="utf-8", newline="\n").write(render_svg(prs))
+    open(SVG_PATH, "w", encoding="utf-8", newline="\n").write(render_svg())
     open(TICKER_PATH, "w", encoding="utf-8", newline="\n").write(render_ticker())
-    update_readme(prs)
-    print(f"{len(prs)} pull requests · wrote assets/terminal.svg, assets/ticker.svg and README.md")
+    print("Wrote assets/terminal.svg and assets/ticker.svg")
