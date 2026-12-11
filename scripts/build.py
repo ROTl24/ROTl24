@@ -13,10 +13,13 @@ from shapely.geometry import MultiPolygon
 from glyphs import G
 
 OUT = Path(__file__).parent.parent / "assets"
-INK = {"light": "#1F2328", "dark": "#F0F6FC"}  # GitHub 浅色 / 深色主题的正文色
-
-HAIR = 1.15            # 牵丝粗细
-WEIGHT = .86           # 主笔粗细倍数
+# 墨色、牵丝粗细、主笔粗细倍数、描边。深色底上的亮线显得细，所以写得更重。
+# 浅色版的白描边在白底上看不见；夜间模式插件只反转网页、不反转图片时，靠它认字。
+THEMES = {
+    "light": ("#1F2328", 1.15, .86, "#fff"),
+    "dark": ("#fff", 1.35, 1.08, None),
+}
+HALO = 1.7             # 描边宽度
 NIB_ASPECT = .6        # 笔尖扁度，决定起收笔的斜切感
 NIB_ANGLE = np.radians(50)
 SLANT = .06
@@ -86,7 +89,7 @@ def spline(points):
     return np.c_[curve, PchipInterpolator(s[knots], P[:, 2])(s)]
 
 
-def relax(run):
+def relax(run, hair, weight):
     """按弧长重采样并抚平手抖，两端不动。"""
     s = arc(run)
     keep = np.r_[True, np.diff(s) > 1e-9]
@@ -100,19 +103,19 @@ def relax(run):
         mirrored = np.r_[-r[:0:-1], r, -r[-2::-1]]
         out.append(gaussian_filter1d(mirrored, min(sigma / STEP, n / 6))[n - 1:2 * n - 1] + base)
     run = np.c_[tuple(out)]
-    run[:, 2] = HAIR + np.maximum(run[:, 2] - 1.15, 0) * WEIGHT
+    run[:, 2] = hair + np.maximum(run[:, 2] - 1.15, 0) * weight
     return run
 
 
-def strokes():
+def strokes(hair, weight):
     """在折角处断开，返回每一笔的 (x, y, 粗细) 采样。"""
     runs, current = [], []
     for x, y, w, corner in sentence():
         current.append((x, y, w))
         if corner and len(current) > 1:
-            runs.append(relax(spline(current)))
+            runs.append(relax(spline(current), hair, weight))
             current = [(x, y, w)]
-    return runs + [relax(spline(current))]
+    return runs + [relax(spline(current), hair, weight)]
 
 
 def stamps(run):
@@ -167,13 +170,12 @@ def pieces(runs):
         cuts = np.linspace(0, len(run) - 1, max(1, round(len(run) * STEP / PIECE)) + 1).astype(int)
         for a, b in zip(cuts, cuts[1:]):
             lo, hi = max(0, a - 3), min(len(run), b + 4)
-            line = run[a:b + 1:6, :2]
-            line = np.vstack([line, run[b, :2]]) if (b - a) % 6 else line
+            line = run[np.unique(np.r_[a:b:6, b]), :2]
             reach = run[a:b + 1, 2].max()
             for end, inner in ((0, 1), (-1, -2)):  # 遮罩两头伸出去，盖住笔尖
                 v = line[end] - line[inner]
                 line[end] = line[end] + v / np.hypot(*v) * (reach * .75 + 1)
-            yield shape_path(outline(nibs[lo:hi])), line_path(line), reach * 1.5 + 2, clock + t[a], t[b] - t[a]
+            yield outline(nibs[lo:hi]), line, reach * 1.5 + 2 + 2 * HALO, clock + t[a], t[b] - t[a]
         clock += t[-1]
 
 
@@ -183,19 +185,26 @@ def svg(body, style=""):
             f'role="img" aria-labelledby="t"><title id="t">我想做点有意思的东西</title>{style}{body}</svg>\n')
 
 
+def paint(shape_id, ink, halo):
+    """先铺描边，再铺墨，描边不会切断交叉的笔画。"""
+    under = f'<use href="#{shape_id}" fill="{halo}" stroke="{halo}" stroke-width="{2 * HALO * GRID:.0f}" stroke-linejoin="round"/>' if halo else ""
+    return f'{under}<use href="#{shape_id}" fill="{ink}"/>'
+
+
 def main():
-    runs = strokes()
-    masks, inks = [], []
-    for i, (ink, line, width, start, duration) in enumerate(pieces(runs)):
-        masks.append(f'<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="{BOX[2] * GRID}" height="{BOX[3] * GRID}">'
-                     f'<path d="{line}" pathLength="1" stroke-width="{width * GRID:.0f}" '
-                     f'style="animation-delay:{DELAY + start:.3f}s;animation-duration:{duration:.3f}s"/></mask>')
-        inks.append(f'<path d="{ink}" mask="url(#m{i})"/>')
     style = ("<style>mask path{fill:none;stroke:#fff;stroke-dasharray:1 2;animation:write linear backwards}"
              "@keyframes write{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}"
              "@media(prefers-reduced-motion:reduce){mask path{animation:none}}</style>")
-    for theme, color in INK.items():
-        text = svg(f'<defs>{"".join(masks)}</defs><g fill="{color}">{"".join(inks)}</g>', style)
+    for theme, (ink, hair, weight, halo) in THEMES.items():
+        runs = strokes(hair, weight)
+        masks, parts = [], []
+        for i, (shape, line, width, start, duration) in enumerate(pieces(runs)):
+            x0, y0, x1, y1 = np.rint(np.array(shape.buffer(HALO + 1).bounds) * GRID).astype(int)
+            masks.append(f'<mask id="m{i}" maskUnits="userSpaceOnUse" x="{x0}" y="{y0}" width="{x1 - x0}" height="{y1 - y0}">'
+                         f'<path d="{line_path(line)}" pathLength="1" stroke-width="{width * GRID:.0f}" '
+                         f'style="animation-delay:{DELAY + start:.3f}s;animation-duration:{duration:.3f}s"/></mask>')
+            parts.append(f'<path d="{shape_path(shape)}" mask="url(#m{i})"/>')
+        text = svg(f'<defs>{"".join(masks)}<g id="k">{"".join(parts)}</g></defs>{paint("k", ink, halo)}', style)
         (OUT / f"lettering-{theme}.svg").write_text(text, encoding="utf-8", newline="\n")
 
 
