@@ -1,178 +1,203 @@
-"""Build the two animated SVG banners used in the profile README.
+"""把 glyphs.py 里的走笔数据接成一根线，生成 GitHub 主页用的 SVG。
 
-Run from the repo root:  python scripts/build.py
+依赖：numpy scipy shapely。运行：python scripts/build.py
 """
-from __future__ import annotations
+from pathlib import Path
 
-import html
-import os
+import numpy as np
+from scipy.interpolate import PchipInterpolator
+from scipy.ndimage import gaussian_filter1d
+from shapely import MultiPoint, union_all
+from shapely.geometry import MultiPolygon
 
-LOGIN = "ROTl24"
-NAME = "dickbown"
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SVG_PATH = os.path.join(ROOT, "assets", "profile-terminal.svg")
+from glyphs import G
 
+OUT = Path(__file__).parent.parent / "assets"
+INK = {"light": "#1F2328", "dark": "#F0F6FC"}  # GitHub 浅色 / 深色主题的正文色
 
-# ------------------------------------------------------------- terminal -----
+HAIR = 1.15            # 牵丝粗细
+WEIGHT = .86           # 主笔粗细倍数
+NIB_ASPECT = .6        # 笔尖扁度，决定起收笔的斜切感
+NIB_ANGLE = np.radians(50)
+SLANT = .06
+STEP = .25             # 采样间距
+PIECE = 40             # 动画分段长度
+SECONDS = 5.6          # 写完整句的时间
+DELAY = .3
+GRID = 20              # 输出坐标精度：1/20 单位
 
-W = 1100
-PAD_X, LINE_H, TOP = 40, 30, 94           # left padding, line height, first baseline
-FS, CW = 18, 10.8                         # font size, forced character advance
-CMD_CPS = 0.055                           # seconds per typed character
-PROMPT = "~ $ "
-FONT = ("ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, "
-        "'Liberation Mono', 'DejaVu Sans Mono', monospace")
-
-C = dict(bg="#0B0F17", border="#1C2433", bar="#111826", title="#6B7A90",
-         prompt="#3FB950", cmd="#E6EDF3", out="#8B98A9", key="#C9D1D9", art="#E6EDF3",
-         orange="#FF9F43")
-
-ART = [  # figlet "slant"
-    "       ___      __   __                      ",
-    "  ____/ (_)____/ /__/ /_  ____ _      ______ ",
-    " / __  / / ___/ //_/ __ \\/ __ \\ | /| / / __ \\",
-    "/ /_/ / / /__/ ,< / /_/ / /_/ / |/ |/ / / / /",
-    "\\__,_/_/\\___/_/|_/_.___/\\____/|__/|__/_/ /_/ ",
+# 字、左上角 x、y、大小
+LAYOUT = [
+    ("我", 70, 16, 1.15), ("想", 197, 30, 1.0), ("做", 311, 24, 1.0), ("点", 439, 38, .88),
+    ("有", 232, 182, 1.18), ("意", 364, 196, 1.02), ("思", 479, 204, .96),
+    ("的", 596, 210, .84), ("东", 700, 188, 1.1), ("西", 824, 204, 1.0),
 ]
-ART_W = max(len(r) for r in ART)
-INFO_COL = ART_W + 4
+ENTRY = [(-10, 118, 1.2), (30, 100, 1.2), (66, 62, 1.2), (96, 24, 1.2), (116, 14, 1.2)]
+EXIT = [(842, 300, 1.2), (874, 312, 3.2), (934, 301, 3.4), (1000, 272, 1.8), (1070, 262, 1.2)]
+LINKS = {  # 写到第几个字之前，先走这段连线
+    4: [(538, 132, 1.6), (537, 144, 1.3), (490, 151, 1.4), (352, 153, 1.9),
+        (250, 174, 1.6), (206, 203, 1.3), (206, 221, 1.1), (224, 224, 1.2)],
+    5: [(352, 236, 1.2), (384, 196, 1.2), (404, 184, 1.2)],
+}
+BOX = (0, 0, 1060, 326)
 
 
-def neofetch_block() -> list[dict]:
-    """Side-by-side figlet name and profile info."""
-    info = [
-        [(f"{NAME}@github", "key")],
-        [("─" * len(f"{NAME}@github"), "out")],
-        [("Role      ", "key"), ("AI product builder", "cmd")],
-        [("Location  ", "key"), ("Germany · 12 countries so far", "cmd")],
-        [("Languages ", "key"), ("English (native)", "cmd")],
-        [("Focus     ", "key"), ("agents · creative tooling · full-stack", "cmd")],
-        [("Projects  ", "key"), ("wenyao", "orange"), (" · ", "out"), ("session-board", "orange")],
-        [("          ", "key"), ("tiktok-ai-skills", "orange")],
-        [("Contact   ", "key"), ("xdickbown@gmail.com", "cmd")],
-    ]
-    rows: list[dict] = []
-    for i in range(max(len(ART), len(info))):
-        segs: list = []
-        left = ART[i] if i < len(ART) else ""
-        segs.append((left.ljust(INFO_COL), "art" if i < len(ART) else "out"))
-        if i < len(info):
-            segs += info[i]
-        rows.append({"typed": False, "segs": segs})
-    return rows
+def parse(text):
+    for token in text.split():
+        values = [float(v) for v in token.rstrip("!").split(",")]
+        yield values[0], values[1], values[2] if len(values) > 2 else 1.3, token.endswith("!")
 
 
-def terminal_lines() -> list[dict]:
-    """Each line: {'segs': [(text, color)], 'typed': bool}. Typed lines start with the prompt."""
-    P = [(PROMPT, "prompt")]
-    lines: list[dict] = [{"typed": True, "segs": P + [("neofetch", "cmd")]}]
-    lines += neofetch_block()
-    lines += [
-        {"typed": False, "segs": [("", "out")]},
-        {"typed": True, "segs": list(P)},  # idle prompt with a blinking caret
-    ]
-    return lines
+def sentence():
+    points = [(*p, False) for p in ENTRY]
+    for i, (char, x, y, size) in enumerate(LAYOUT):
+        points += [(*p, False) for p in LINKS.get(i, [])]
+        points += [(x + (px + SLANT * (50 - py)) * size, y + py * size, w * size ** .6, corner)
+                   for px, py, w, corner in parse(G[char])]
+    return points + [(*p, False) for p in EXIT]
 
 
-def clip(i: int, y: int, start_w: float, anims: str) -> str:
-    return (f'<clipPath id="c{i}"><rect x="{PAD_X}" y="{y - 22}" width="{start_w:.1f}" '
-            f'height="{LINE_H}">{anims}</rect></clipPath>')
+def arc(xy):
+    return np.r_[0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
 
 
-def render_svg() -> str:
-    lines = terminal_lines()
-    height = TOP + LINE_H * len(lines) + 24
-    t = 0.6  # timeline cursor in seconds
-    defs, body, caret = [], [], []
-    p = len(PROMPT)
-
-    for i, ln in enumerate(lines):
-        y = TOP + i * LINE_H
-        text = "".join(s for s, _ in ln["segs"])
-        n = len(text)
-        width = n * CW
-        tspans = "".join(f'<tspan fill="{C[c]}">{html.escape(s)}</tspan>' for s, c in ln["segs"])
-        body.append(f'<text x="{PAD_X}" y="{y}" clip-path="url(#c{i})" textLength="{width:.1f}" '
-                    f'lengthAdjust="spacing">{tspans}</text>')
-
-        if not ln["typed"]:
-            defs.append(clip(i, y, 0, f'<set attributeName="width" to="{width:.1f}" begin="{t:.2f}s" fill="freeze"/>'))
-            t += 0.12
-            if i + 1 < len(lines) and lines[i + 1]["typed"]:
-                t += 0.45
-            continue
-
-        typed = n - p
-        caret.append(f'<set attributeName="y" to="{y - 17}" begin="{t:.2f}s" fill="freeze"/>')
-        if typed:
-            dur = typed * CMD_CPS
-            values = ";".join(f"{(p + k) * CW:.1f}" for k in range(typed + 1))
-            xs = ";".join(f"{PAD_X + (p + k) * CW:.1f}" for k in range(typed + 1))
-            defs.append(clip(i, y, 0,
-                             f'<set attributeName="width" to="{p * CW:.1f}" begin="{t:.2f}s" fill="freeze"/>'
-                             f'<animate attributeName="width" begin="{t:.2f}s" dur="{dur:.2f}s" values="{values}" '
-                             f'calcMode="discrete" fill="freeze"/>'))
-            caret.append(f'<set attributeName="opacity" to="1" begin="{t:.2f}s" fill="freeze"/>')
-            caret.append(f'<animate attributeName="x" begin="{t:.2f}s" dur="{dur:.2f}s" values="{xs}" '
-                         f'calcMode="discrete" fill="freeze"/>')
-            t += dur + 0.35
-            caret.append(f'<set attributeName="opacity" to="0" begin="{t:.2f}s" fill="freeze"/>')
-        else:
-            defs.append(clip(i, y, 0, f'<set attributeName="width" to="{width:.1f}" begin="{t:.2f}s" fill="freeze"/>'))
-            caret.append(f'<set attributeName="x" to="{PAD_X + p * CW:.1f}" begin="{t:.2f}s" fill="freeze"/>')
-            caret.append(f'<animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.55;0.55;1" '
-                         f'dur="1.1s" begin="{t:.2f}s" repeatCount="indefinite"/>')
-
-    caret_el = (f'<rect x="{PAD_X}" y="{TOP - 17}" width="{CW:.1f}" height="22" rx="1" '
-                f'fill="{C["cmd"]}" opacity="0">' + "".join(caret) + "</rect>")
-    nl = "\n"
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" viewBox="0 0 {W} {height}" role="img" aria-labelledby="t d">
-<title id="t">{NAME} ({LOGIN}) terminal</title>
-<desc id="d">Animated terminal: profile info and projects wenyao, session-board, and tiktok-ai-skills.</desc>
-<style>text{{font-family:{FONT};font-size:{FS}px;white-space:pre}}</style>
-<defs>{"".join(defs)}</defs>
-<rect x="0.5" y="0.5" width="{W - 1}" height="{height - 1}" rx="14" fill="{C['bg']}" stroke="{C['border']}"/>
-<path d="M14.5 0.5h{W - 29}a14 14 0 0 1 14 14v31.5H0.5V14.5a14 14 0 0 1 14-14z" fill="{C['bar']}"/>
-<line x1="0.5" y1="46" x2="{W - 0.5}" y2="46" stroke="{C['border']}"/>
-<circle cx="26" cy="23" r="6" fill="#FF5F57"/><circle cx="46" cy="23" r="6" fill="#FEBC2E"/><circle cx="66" cy="23" r="6" fill="#28C840"/>
-<text x="{W / 2}" y="29" text-anchor="middle" fill="{C['title']}" font-size="14">{NAME}@github — ~</text>
-{nl.join(body)}
-{caret_el}
-</svg>
-"""
+def spline(points):
+    """向心 Catmull-Rom 曲线；粗细沿弧长单调插值。"""
+    P = np.asarray(points, float)
+    xy = P[:, :2]
+    if len(P) == 2:
+        return P[0] + (P[1] - P[0]) * np.linspace(0, 1, max(2, int(arc(xy)[-1] / STEP)))[:, None]
+    head = xy[0] - (xy[1] - xy[0]) * .9 + (xy[2] - xy[1]) * .35
+    tail = xy[-1] + (xy[-1] - xy[-2]) * .9 - (xy[-2] - xy[-3]) * .35
+    Q = np.vstack([head, xy, tail])
+    parts = []
+    for i in range(1, len(P)):
+        p = Q[i - 1:i + 3]
+        t = np.r_[0, np.cumsum(np.sqrt(np.hypot(*np.diff(p, axis=0).T)))]
+        n = max(3, int(np.hypot(*(p[2] - p[1])) * 1.2 / STEP))
+        u = np.linspace(t[1], t[2], n, endpoint=i == len(P) - 1)[:, None]
+        lerp = lambda a, b, j, k: ((t[k] - u) * a + (u - t[j]) * b) / (t[k] - t[j])
+        a1, a2, a3 = lerp(p[0], p[1], 0, 1), lerp(p[1], p[2], 1, 2), lerp(p[2], p[3], 2, 3)
+        parts.append(lerp(lerp(a1, a2, 0, 2), lerp(a2, a3, 1, 3), 1, 2))
+    curve = np.vstack(parts)
+    knots = np.cumsum([0] + [len(p) for p in parts])
+    knots[-1] -= 1
+    s = arc(curve)
+    return np.c_[curve, PchipInterpolator(s[knots], P[:, 2])(s)]
 
 
-# --------------------------------------------------------------- ticker -----
+def relax(run):
+    """按弧长重采样并抚平手抖，两端不动。"""
+    s = arc(run)
+    keep = np.r_[True, np.diff(s) > 1e-9]
+    n = max(4, int(s[-1] / STEP))
+    u = np.linspace(0, s[-1], n)
+    out = []
+    for column, sigma in zip(run.T, (2.8, 2.8, 3.8)):
+        v = np.interp(u, s[keep], column[keep])
+        base = np.linspace(v[0], v[-1], n)
+        r = v - base
+        mirrored = np.r_[-r[:0:-1], r, -r[-2::-1]]
+        out.append(gaussian_filter1d(mirrored, min(sigma / STEP, n / 6))[n - 1:2 * n - 1] + base)
+    run = np.c_[tuple(out)]
+    run[:, 2] = HAIR + np.maximum(run[:, 2] - 1.15, 0) * WEIGHT
+    return run
 
-TICKER_PATH = os.path.join(ROOT, "assets", "ticker.svg")
-TICKER_ITEMS = ["agent systems", "creative tooling", "full-stack products", "wenyao",
-                "tiktok-ai-skills", "open source", "based in germany", "12 countries", "odd little products"]
+
+def strokes():
+    """在折角处断开，返回每一笔的 (x, y, 粗细) 采样。"""
+    runs, current = [], []
+    for x, y, w, corner in sentence():
+        current.append((x, y, w))
+        if corner and len(current) > 1:
+            runs.append(relax(spline(current)))
+            current = [(x, y, w)]
+    return runs + [relax(spline(current))]
 
 
-def render_ticker() -> str:
-    """Orange strip with an endlessly scrolling line of text (SMIL translate, seamless loop)."""
-    h, fs, cw = 46, 14, 8.4
-    projects = {"wenyao", "tiktok-ai-skills"}
-    segs = []
-    for it in TICKER_ITEMS:
-        segs.append((it.upper(), "orange" if it in projects else "out"))
-        segs.append(("   ✦   ", "title"))
-    phrase = "".join(t for t, _ in segs)
-    seg_w = len(phrase) * cw
-    reps = int(W / seg_w) + 2
-    text = "".join(f'<tspan fill="{C[c]}">{html.escape(t)}</tspan>' for t, c in segs * reps)
-    total_w = seg_w * reps
-    dur = seg_w / 60  # 60 px per second
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{h}" viewBox="0 0 {W} {h}" role="img" aria-label="{html.escape(' · '.join(TICKER_ITEMS))}">
-<defs><clipPath id="strip"><rect x="0" y="0" width="{W}" height="{h}" rx="10"/></clipPath></defs>
-<rect x="0.5" y="0.5" width="{W - 1}" height="{h - 1}" rx="10" fill="{C['bar']}" stroke="{C['border']}"/>
-<g clip-path="url(#strip)"><text x="0" y="{h / 2 + fs * 0.36:.1f}" font-family="{FONT}" font-size="{fs}px" font-weight="600" letter-spacing="0.08em" textLength="{total_w:.1f}" lengthAdjust="spacing" xml:space="preserve">{text}<animateTransform attributeName="transform" type="translate" from="0 0" to="{-seg_w:.1f} 0" dur="{dur:.2f}s" repeatCount="indefinite"/></text></g>
-</svg>
-"""
+def stamps(run):
+    """每个采样点上的笔尖轮廓：主笔是斜椭圆，牵丝接近圆。"""
+    d = np.gradient(run[:, :2], axis=0)
+    d = gaussian_filter1d(d, 6, axis=0, mode="nearest")
+    d /= np.maximum(np.hypot(*d.T), 1e-9)[:, None]
+    c, s = np.cos(NIB_ANGLE), np.sin(NIB_ANGLE)
+    w = run[:, 2]
+    a = 1 - (1 - NIB_ASPECT) * np.clip((w - 1.2) / 2.5, 0, 1)
+    across = np.hypot(-d[:, 1] * c + d[:, 0] * s, a * (d[:, 1] * s + d[:, 0] * c)) / np.sqrt(a)
+    r = w / 2 / across ** .75 / np.sqrt(a)
+    t = np.linspace(0, 2 * np.pi, 36, endpoint=False)
+    u, v = r[:, None] * np.cos(t), (r * a)[:, None] * np.sin(t)
+    return np.stack([run[:, :1] + u * c - v * s, run[:, 1:2] + u * s + v * c], axis=-1)
+
+
+def outline(nibs):
+    hulls = [MultiPoint(np.vstack(nibs[i:i + 3])).convex_hull for i in range(0, max(1, len(nibs) - 2), 2)]
+    return union_all(hulls).simplify(.03)
+
+
+def ring_path(ring):
+    q = np.rint(np.asarray(ring.coords)[:-1] * GRID).astype(int)
+    steps = [tuple(v) for v in np.diff(q, axis=0) if v.any()]
+    return f"M{q[0][0]} {q[0][1]}l" + " ".join(f"{x} {y}" for x, y in steps).replace(" -", "-") + "z"
+
+
+def shape_path(shape):
+    polygons = shape.geoms if isinstance(shape, MultiPolygon) else [shape]
+    return "".join(ring_path(r) for p in polygons for r in (p.exterior, *p.interiors))
+
+
+def line_path(xy):
+    q = np.rint(xy * GRID).astype(int)
+    return f"M{q[0][0]} {q[0][1]}l" + " ".join(f"{x} {y}" for x, y in np.diff(q, axis=0)).replace(" -", "-")
+
+
+def pace(run):
+    """每个采样点用时：折角处放慢，粗笔比牵丝慢。"""
+    s = arc(run)
+    edge = np.minimum(s, s[-1] - s)
+    speed = (.4 + .6 * np.clip(edge / 16, 0, 1)) * (1.5 - .75 * np.clip(run[:, 2] / 7, 0, 1))
+    return np.r_[0, np.cumsum(np.diff(s) / speed[1:])]
+
+
+def pieces(runs):
+    total = sum(pace(r)[-1] for r in runs)
+    clock = 0
+    for run in runs:
+        t, nibs = pace(run) / total * SECONDS, stamps(run)
+        cuts = np.linspace(0, len(run) - 1, max(1, round(len(run) * STEP / PIECE)) + 1).astype(int)
+        for a, b in zip(cuts, cuts[1:]):
+            lo, hi = max(0, a - 3), min(len(run), b + 4)
+            line = run[a:b + 1:6, :2]
+            line = np.vstack([line, run[b, :2]]) if (b - a) % 6 else line
+            reach = run[a:b + 1, 2].max()
+            for end, inner in ((0, 1), (-1, -2)):  # 遮罩两头伸出去，盖住笔尖
+                v = line[end] - line[inner]
+                line[end] = line[end] + v / np.hypot(*v) * (reach * .75 + 1)
+            yield shape_path(outline(nibs[lo:hi])), line_path(line), reach * 1.5 + 2, clock + t[a], t[b] - t[a]
+        clock += t[-1]
+
+
+def svg(body, style=""):
+    w, h = BOX[2], BOX[3]
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w * GRID} {h * GRID}" '
+            f'role="img" aria-labelledby="t"><title id="t">我想做点有意思的东西</title>{style}{body}</svg>\n')
+
+
+def main():
+    runs = strokes()
+    masks, inks = [], []
+    for i, (ink, line, width, start, duration) in enumerate(pieces(runs)):
+        masks.append(f'<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="{BOX[2] * GRID}" height="{BOX[3] * GRID}">'
+                     f'<path d="{line}" pathLength="1" stroke-width="{width * GRID:.0f}" '
+                     f'style="animation-delay:{DELAY + start:.3f}s;animation-duration:{duration:.3f}s"/></mask>')
+        inks.append(f'<path d="{ink}" mask="url(#m{i})"/>')
+    style = ("<style>mask path{fill:none;stroke:#fff;stroke-dasharray:1 2;animation:write linear backwards}"
+             "@keyframes write{from{stroke-dashoffset:1}to{stroke-dashoffset:0}}"
+             "@media(prefers-reduced-motion:reduce){mask path{animation:none}}</style>")
+    for theme, color in INK.items():
+        text = svg(f'<defs>{"".join(masks)}</defs><g fill="{color}">{"".join(inks)}</g>', style)
+        (OUT / f"lettering-{theme}.svg").write_text(text, encoding="utf-8", newline="\n")
 
 
 if __name__ == "__main__":
-    os.makedirs(os.path.dirname(SVG_PATH), exist_ok=True)
-    open(SVG_PATH, "w", encoding="utf-8", newline="\n").write(render_svg())
-    open(TICKER_PATH, "w", encoding="utf-8", newline="\n").write(render_ticker())
-    print("Wrote assets/profile-terminal.svg and assets/ticker.svg")
+    main()
